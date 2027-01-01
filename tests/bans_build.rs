@@ -398,3 +398,71 @@ allow-globs = [
 
     insta::assert_json_snapshot!(diags);
 }
+
+/// Verifies the files in git dependencies are checked, except for the `.git` directory in the root of the checkout
+#[test]
+fn checks_git_dependencies() {
+    // Everything is local to this directory, including CARGO_HOME, so unlike the
+    // other tests this doesn't need the network and can also run in CI
+    let td = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = td.path();
+    let dep = root.join("dep");
+    let app = root.join("app");
+
+    let app_manifest = format!(
+        "[package]\nname = 'app'\n[dependencies]\ndep.git = '{}'\n[workspace]\n",
+        url::Url::from_directory_path(&dep).unwrap()
+    );
+
+    std::fs::create_dir_all(dep.join("src")).unwrap();
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    for (path, contents) in [
+        ("dep/Cargo.toml", "[package]\nname = 'dep'\n"),
+        ("dep/src/lib.rs", ""),
+        ("dep/build.rs", ""), // only crates that execute at build time are checked
+        ("dep/script.sh", ""),
+        ("app/Cargo.toml", app_manifest.as_str()),
+        ("app/src/lib.rs", ""),
+    ] {
+        std::fs::write(root.join(path), contents).unwrap();
+    }
+
+    for args in ["init -q", "add .", "commit -qm init"] {
+        let status = std::process::Command::new("git")
+            .current_dir(&dep)
+            .args(
+                "-c user.name=test -c user.email=test@example.com -c commit.gpgsign=false"
+                    .split(' '),
+            )
+            .args(args.split(' '))
+            .status()
+            .expect("failed to run git");
+        assert!(status.success(), "git {args} failed");
+    }
+
+    let mut cmd = krates::cm::MetadataCommand::new();
+    cmd.current_dir(&app)
+        .env("CARGO_HOME", root.join("cargo-home"));
+    let krates: cargo_deny::Krates = krates::Builder::new()
+        .build(cmd, krates::NoneFilter)
+        .unwrap();
+
+    let dep = krates.krates().find(|k| k.name == "dep").unwrap();
+    let checkout = dep.manifest_path.parent().unwrap();
+    std::fs::write(checkout.join(".git/hook.sh"), "").unwrap();
+
+    let diags = gather_diagnostics::<cargo_deny::bans::cfg::Config, _, _>(
+        &krates,
+        func_name!(),
+        Config::new("[build]\nscript-extensions = ['sh']"),
+        |ctx, tx| cargo_deny::bans::check(ctx, None, tx),
+    );
+
+    let denied: Vec<_> = diags
+        .iter()
+        .filter(|d| field_eq!(d, "/fields/code", "denied-by-extension"))
+        .map(|d| d.pointer("/fields/notes/0").unwrap())
+        .collect();
+
+    assert_eq!(denied, ["path = '$crate/script.sh'"]);
+}

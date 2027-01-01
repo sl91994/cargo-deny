@@ -1397,9 +1397,9 @@ pub fn check_build(
                     // Skip git folders for git sources, they won't be present in
                     // regular packages, and the example scripts in typical
                     // clones are...not interesting
-                    !is_git_src
-                        || (entry.path().file_name() == Some(std::ffi::OsStr::new(".git"))
-                            && entry.path().parent() == Some(root.as_std_path()))
+                    !(is_git_src
+                        && entry.path().file_name() == Some(std::ffi::OsStr::new(".git"))
+                        && entry.path().parent() == Some(root.as_std_path()))
                 })
             {
                 let Ok(entry) = entry else {
